@@ -256,15 +256,47 @@ as_root() {
     if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
 }
 
+# Can this package manager install the package?  Asked only of winetricks,
+# which some distributions keep out of their default repositories: Debian has
+# it in contrib, RHEL and its rebuilds in EPEL.  For apt, call after "apt-get
+# update", so that the answer reflects the current package lists.
+pkg_available() {
+    local cand
+    case "$1" in
+        apt)    cand=$(apt-cache policy "$2" 2>/dev/null | sed -n 's/^ *Candidate: //p')
+                [ -n "$cand" ] && [ "$cand" != "(none)" ] ;;
+        pacman) pacman -Si "$2" >/dev/null 2>&1 ;;
+        # As root, so the metadata it downloads is the cache "dnf install" uses.
+        dnf)    as_root dnf -q info "$2" >/dev/null 2>&1 ;;
+        zypper) zypper --non-interactive --quiet search --match-exact "$2" >/dev/null 2>&1 ;;
+        *)      return 1 ;;
+    esac
+}
+
+# winetricks is a single shell script, and its authors publish the current one
+# for exactly this, so a distribution without a package still gets it.
+WINETRICKS_URL="https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
+fetch_winetricks() {
+    local tmp="${TMPDIR:-/tmp}/winetricks.$$"
+    info "Installing winetricks from ${WINETRICKS_URL} to /usr/local/bin"
+    curl -fsSL --retry 3 -o "$tmp" "$WINETRICKS_URL" \
+        || { rm -f "$tmp"; die "Could not download winetricks from ${WINETRICKS_URL}."; }
+    as_root install -m 0755 "$tmp" /usr/local/bin/winetricks
+    rm -f "$tmp"
+}
+
 # The InstallShield bootstrapper is a 32-bit binary, so a 64-bit-only Wine
 # cannot run it even though PSCAD itself is 64-bit.  Each package manager gets
 # the same five tools under its own package names.  "missing" is installed or
 # the step fails; "optional" is the 32-bit half of Wine where a distribution
 # packages it separately and may no longer ship it (openSUSE, as its Wine moves
-# to new WoW64), so a failure there is only a warning.  Anything already on
-# PATH is left alone, which keeps a custom Wine such as wine-cachyos in place.
+# to new WoW64), so a failure there is only a warning.  Where the distribution
+# has no winetricks package, upstream's script is fetched instead, along with
+# the cabextract and unzip it needs to unpack what it downloads.  Anything
+# already on PATH is left alone, which keeps a custom Wine such as wine-cachyos
+# in place.
 install_deps() {
-    local pm="$1" missing=() optional=()
+    local pm="$1" missing=() optional=() need_winetricks=0 fetch=0
     local py=python3
     [ "$pm" = pacman ] && py=python
     if ! command -v wine >/dev/null; then
@@ -274,7 +306,7 @@ install_deps() {
             *)      missing+=(wine) ;;
         esac
     fi
-    command -v winetricks >/dev/null || missing+=(winetricks)
+    command -v winetricks >/dev/null || need_winetricks=1
     command -v curl       >/dev/null || missing+=(curl)
     command -v gcc        >/dev/null || missing+=(gcc)
     command -v python3    >/dev/null || missing+=("$py")
@@ -286,36 +318,52 @@ install_deps() {
         [[ $(dpkg-query -W -f='${Status}' wine32 2>/dev/null || true) == *" installed" ]] \
             || missing+=(wine32)
     fi
-    if [ ${#missing[@]} -eq 0 ] && [ ${#optional[@]} -eq 0 ]; then
+    if [ ${#missing[@]} -eq 0 ] && [ ${#optional[@]} -eq 0 ] && [ "$need_winetricks" -eq 0 ]; then
         info "All prerequisites already installed."
         return 0
     fi
-    info "Installing with ${pm}: ${missing[*]} ${optional[*]}"
-    case "$pm" in
-        apt)
-            as_root dpkg --add-architecture i386
-            as_root apt-get update
-            as_root apt-get install -y "${missing[@]}"
-            ;;
-        pacman)
-            # No -y: refreshing the databases without upgrading is a partial
-            # upgrade, which Arch does not support.  Run "pacman -Syu" first if
-            # pacman cannot find a package.
-            as_root pacman -S --needed --noconfirm "${missing[@]}"
-            ;;
-        dnf)
-            # winetricks is in EPEL, not the base repositories, on RHEL and
-            # its rebuilds.
-            as_root dnf install -y "${missing[@]}"
-            ;;
-        zypper)
-            [ ${#missing[@]} -eq 0 ] \
-                || as_root zypper --non-interactive install "${missing[@]}"
-            [ ${#optional[@]} -eq 0 ] \
-                || as_root zypper --non-interactive install "${optional[@]}" \
-                || warn "Could not install ${optional[*]}; carrying on with 64-bit Wine only."
-            ;;
-    esac
+    if [ "$pm" = apt ]; then
+        as_root dpkg --add-architecture i386
+        as_root apt-get update
+    fi
+    if [ "$need_winetricks" -eq 1 ]; then
+        if pkg_available "$pm" winetricks; then
+            missing+=(winetricks)
+        else
+            info "No winetricks package available from ${pm}; will use upstream's script."
+            fetch=1
+            command -v cabextract >/dev/null || missing+=(cabextract)
+            command -v unzip      >/dev/null || missing+=(unzip)
+        fi
+    fi
+    if [ ${#missing[@]} -gt 0 ] || [ ${#optional[@]} -gt 0 ]; then
+        info "Installing with ${pm}: ${missing[*]} ${optional[*]}"
+    fi
+    if [ ${#missing[@]} -gt 0 ]; then
+        case "$pm" in
+            apt)
+                as_root apt-get install -y "${missing[@]}"
+                ;;
+            pacman)
+                # No -y: refreshing the databases without upgrading is a
+                # partial upgrade, which Arch does not support.  Run "pacman
+                # -Syu" first if pacman cannot find a package.
+                as_root pacman -S --needed --noconfirm "${missing[@]}"
+                ;;
+            dnf)
+                # Wine itself is in EPEL on RHEL and its rebuilds.
+                as_root dnf install -y "${missing[@]}"
+                ;;
+            zypper)
+                as_root zypper --non-interactive install "${missing[@]}"
+                ;;
+        esac
+    fi
+    if [ ${#optional[@]} -gt 0 ]; then
+        as_root zypper --non-interactive install "${optional[@]}" \
+            || warn "Could not install ${optional[*]}; carrying on with 64-bit Wine only."
+    fi
+    [ "$fetch" -eq 0 ] || fetch_winetricks
 }
 
 if [ "$SKIP_DEPS" -eq 0 ]; then
@@ -339,7 +387,7 @@ info "Wine: $(wine --version)"
 # 32-bit Unix side at all -- Arch and its derivatives ship one by default -- and
 # winetricks calls .NET on such a build experimental.  Not fatal, but it is the
 # first thing to suspect if the dotnet48 step below fails.
-if ! find /usr/lib /usr/lib32 /usr/lib64 -maxdepth 3 -type d -name i386-unix 2>/dev/null | grep -q .; then
+if [ -z "$(find /usr/lib /usr/lib32 /usr/lib64 -maxdepth 3 -type d -name i386-unix -print -quit 2>/dev/null || true)" ]; then
     warn "This Wine is built in new WoW64 mode (no 32-bit Unix support)."
     warn "If .NET 4.8 fails to install, use a Wine with real 32-bit support:"
     warn "  Debian/Ubuntu: wine32    Arch/CachyOS: wine-cachyos, or Proton via Lutris"

@@ -14,3 +14,6 @@ PSCAD_*_installer/
 # Install artefacts.
 prefix/
 winetricks-*.log
+
+# Python bytecode from running the tests.
+__pycache__/

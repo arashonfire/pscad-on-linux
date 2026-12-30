@@ -18,10 +18,13 @@ Debian and Ubuntu patch Wine's automatic Mono download out of their packages
 while Arch and its derivatives do not, and Hyprland has none of the KDE tooling
 the KDE path relies on. Other distributions should work. The dependency step
 reads `/etc/os-release` to pick the package manager — `apt` (Debian, Ubuntu,
-Mint), `pacman` (Arch, CachyOS, Manjaro), `dnf` (Fedora, RHEL and rebuilds,
-which need EPEL for winetricks) or `zypper` (openSUSE) — and falls back to
-whichever of those is installed; only the `apt` and `pacman` paths have been
-tested on real installs.
+Mint), `pacman` (Arch, CachyOS, Manjaro), `dnf` (Fedora; RHEL and its rebuilds
+need EPEL for Wine) or `zypper` (openSUSE) — and falls back to whichever of
+those is installed. CI installs the prerequisites in a container of each.
+Where the distribution has no winetricks package (Debian keeps it in
+`contrib`, which is off by default), the script installs upstream's
+winetricks script to `/usr/local/bin` instead, with the `cabextract` and
+`unzip` it needs.
 
 The two PSCAD releases ship different installers, and the script works out
 which one it was handed:
@@ -739,11 +742,14 @@ This repository:
 install-pscad.sh     the installer; the only thing you need to run
 README.md            this file
 fix/pscad_shim.c     the LD_PRELOAD shim, with the reasoning in its comments
+tests/               the test suite; see Tests below
+.github/workflows/   CI, which runs it
 ```
 
 `install-pscad.sh` embeds its own copy of the shim and writes it out at
 install time, so the script is self-contained. `fix/pscad_shim.c` is the same
-source, kept here so it can be read without scrolling through the installer.
+source, kept here so it can be read without scrolling through the installer;
+a test fails if the two ever differ.
 
 What the install creates, by default in `~/PSCAD_<version>`:
 
@@ -788,6 +794,34 @@ resulting executable will not find its runtime DLLs.
 To see what the shim is doing, set `PSCAD_SHIM_DEBUG=1`. To turn its host name
 handling off and confirm a problem is really the shim's doing, set
 `PSCAD_KEEP_FQDN=1`; PSCAD will then crash at startup as described above.
+
+## Tests
+
+None of the tests need Wine, a PSCAD installer or the network. They run in CI
+on every push and pull request (`.github/workflows/ci.yml`), and locally with:
+
+```bash
+python3 -m unittest discover -s tests -p '*.py' -v
+shellcheck -S warning install-pscad.sh tests/deps-in-container.sh
+```
+
+- `tests/compiler.py` runs the GFortran step with Wine and curl mocked.
+- `tests/deps.py` runs the prerequisite step against mocked distributions
+  and package managers.
+- `tests/shim.py` builds `fix/pscad_shim.c` and checks each of its fixes
+  against `tests/fake_resolver.c`, a stand-in for the C library's resolver,
+  so the results do not depend on the machine's host name or DNS. It also
+  checks that the copy of the shim embedded in the script matches
+  `fix/pscad_shim.c`.
+
+CI also installs the prerequisites for real in Ubuntu, Debian, Fedora, Arch
+and openSUSE containers, which catches a package name that does not exist on
+one of them. To run one of those yourself:
+
+```bash
+podman run --rm -v "$PWD:/src:ro,Z" -w /src registry.fedoraproject.org/fedora:latest \
+    bash tests/deps-in-container.sh dnf
+```
 
 ## Known limits
 

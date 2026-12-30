@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax
+        run: |
+          bash -n install-pscad.sh
+          bash -n tests/deps-in-container.sh
+      - name: ShellCheck
+        # shellcheck is preinstalled on GitHub's Ubuntu runners.
+        run: shellcheck --version && shellcheck -S warning install-pscad.sh tests/deps-in-container.sh
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        # compiler.py: the GFortran step, with Wine and curl mocked.
+        # deps.py:     the prerequisite step, against mocked distributions.
+        # shim.py:     builds fix/pscad_shim.c and checks its three fixes.
+        run: python3 -m unittest discover -s tests -p '*.py' -v
+
+  deps:
+    name: Prerequisites on ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            image: docker.io/library/ubuntu:24.04
+            manager: apt
+          - name: Debian 12
+            image: docker.io/library/debian:12
+            manager: apt
+          - name: Fedora
+            image: registry.fedoraproject.org/fedora:latest
+            manager: dnf
+          - name: Arch Linux
+            image: docker.io/library/archlinux:latest
+            manager: pacman
+            # The image ships without sync databases.  A user's system has
+            # them, so fetch them here rather than in the installer.
+            prepare: pacman -Sy --noconfirm >/dev/null &&
+          - name: openSUSE Tumbleweed
+            image: registry.opensuse.org/opensuse/tumbleweed:latest
+            manager: zypper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install prerequisites in ${{ matrix.image }}
+        run: >
+          docker run --rm
+          -e DEBIAN_FRONTEND=noninteractive
+          -v "$PWD:/src:ro" -w /src
+          "${{ matrix.image }}"
+          bash -c '${{ matrix.prepare }} bash tests/deps-in-container.sh ${{ matrix.manager }}'
