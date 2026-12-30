@@ -220,24 +220,114 @@ if [ -e "$PREFIX" ] && [ "$FORCE" -eq 0 ]; then
     die "${PREFIX} already exists. Delete it, pick another --root, or pass --force."
 fi
 
-# The InstallShield bootstrapper is a 32-bit binary, so a 64-bit-only Wine
-# cannot run it even though PSCAD itself is 64-bit.
-if [ "$SKIP_DEPS" -eq 0 ] && command -v apt-get >/dev/null; then
-    missing=()
-    command -v wine      >/dev/null || missing+=(wine wine64)
-    command -v winetricks>/dev/null || missing+=(winetricks)
-    command -v curl      >/dev/null || missing+=(curl)
-    command -v gcc       >/dev/null || missing+=(gcc)
-    command -v python3   >/dev/null || missing+=(python3)
-    dpkg -l wine32 2>/dev/null | grep -q '^ii' || missing+=(wine32)
-    if [ ${#missing[@]} -gt 0 ]; then
-        info "Installing: ${missing[*]}"
-        sudo dpkg --add-architecture i386
-        sudo apt-get update
-        sudo apt-get install -y "${missing[@]}"
+# Which package manager to use.  /etc/os-release names the distribution and,
+# through ID_LIKE, the family it derives from (Mint and Pop!_OS say "ubuntu
+# debian", CachyOS and EndeavourOS "arch", Nobara "fedora", Tumbleweed "suse
+# opensuse").  If that names nothing known, fall back to whichever package
+# manager is on PATH.  Prints apt, pacman, dnf, zypper, or nothing.
+detect_pkg_manager() {
+    local id="" like="" word
+    if [ -r /etc/os-release ]; then
+        id=$(. /etc/os-release && echo "${ID:-}")
+        like=$(. /etc/os-release && echo "${ID_LIKE:-}")
     fi
-else
-    [ "$SKIP_DEPS" -eq 1 ] || warn "Not a Debian/Ubuntu system; install wine (with 32-bit support), winetricks, curl, gcc and python3 yourself."
+    for word in $id $like; do
+        case "${word,,}" in
+            debian|ubuntu|linuxmint|pop|elementary|zorin|kali|raspbian|neon)
+                command -v apt-get >/dev/null && { echo apt; return; } ;;
+            arch|archlinux|cachyos|endeavouros|manjaro|garuda|artix)
+                command -v pacman  >/dev/null && { echo pacman; return; } ;;
+            fedora|rhel|centos|rocky|almalinux|nobara|ultramarine)
+                command -v dnf     >/dev/null && { echo dnf; return; } ;;
+            suse|opensuse|opensuse-leap|opensuse-tumbleweed|sles)
+                command -v zypper  >/dev/null && { echo zypper; return; } ;;
+        esac
+    done
+    for word in apt-get pacman dnf zypper; do
+        if command -v "$word" >/dev/null; then
+            [ "$word" = apt-get ] && word=apt
+            echo "$word"; return
+        fi
+    done
+}
+
+# Run as root without sudo, so that the step also works in a bare container.
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# The InstallShield bootstrapper is a 32-bit binary, so a 64-bit-only Wine
+# cannot run it even though PSCAD itself is 64-bit.  Each package manager gets
+# the same five tools under its own package names.  "missing" is installed or
+# the step fails; "optional" is the 32-bit half of Wine where a distribution
+# packages it separately and may no longer ship it (openSUSE, as its Wine moves
+# to new WoW64), so a failure there is only a warning.  Anything already on
+# PATH is left alone, which keeps a custom Wine such as wine-cachyos in place.
+install_deps() {
+    local pm="$1" missing=() optional=()
+    local py=python3
+    [ "$pm" = pacman ] && py=python
+    if ! command -v wine >/dev/null; then
+        case "$pm" in
+            apt)    missing+=(wine wine64) ;;
+            zypper) missing+=(wine); optional+=(wine-32bit) ;;
+            *)      missing+=(wine) ;;
+        esac
+    fi
+    command -v winetricks >/dev/null || missing+=(winetricks)
+    command -v curl       >/dev/null || missing+=(curl)
+    command -v gcc        >/dev/null || missing+=(gcc)
+    command -v python3    >/dev/null || missing+=("$py")
+    # Debian and Ubuntu split the 32-bit loader into wine32, from the i386
+    # architecture, and do not pull it in with "wine".
+    if [ "$pm" = apt ]; then
+        # Not "dpkg -l | grep -q": under pipefail, grep quitting early can fail
+        # the pipeline and make an installed wine32 look missing.
+        [[ $(dpkg-query -W -f='${Status}' wine32 2>/dev/null || true) == *" installed" ]] \
+            || missing+=(wine32)
+    fi
+    if [ ${#missing[@]} -eq 0 ] && [ ${#optional[@]} -eq 0 ]; then
+        info "All prerequisites already installed."
+        return 0
+    fi
+    info "Installing with ${pm}: ${missing[*]} ${optional[*]}"
+    case "$pm" in
+        apt)
+            as_root dpkg --add-architecture i386
+            as_root apt-get update
+            as_root apt-get install -y "${missing[@]}"
+            ;;
+        pacman)
+            # No -y: refreshing the databases without upgrading is a partial
+            # upgrade, which Arch does not support.  Run "pacman -Syu" first if
+            # pacman cannot find a package.
+            as_root pacman -S --needed --noconfirm "${missing[@]}"
+            ;;
+        dnf)
+            # winetricks is in EPEL, not the base repositories, on RHEL and
+            # its rebuilds.
+            as_root dnf install -y "${missing[@]}"
+            ;;
+        zypper)
+            [ ${#missing[@]} -eq 0 ] \
+                || as_root zypper --non-interactive install "${missing[@]}"
+            [ ${#optional[@]} -eq 0 ] \
+                || as_root zypper --non-interactive install "${optional[@]}" \
+                || warn "Could not install ${optional[*]}; carrying on with 64-bit Wine only."
+            ;;
+    esac
+}
+
+if [ "$SKIP_DEPS" -eq 0 ]; then
+    say "Checking prerequisites"
+    distro=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-${ID:-}}") || true)
+    PKG_MANAGER=$(detect_pkg_manager)
+    info "Distribution: ${distro:-unknown}"
+    if [ -n "$PKG_MANAGER" ]; then
+        install_deps "$PKG_MANAGER"
+    else
+        warn "No supported package manager (apt, pacman, dnf, zypper) found; install wine (with 32-bit support), winetricks, curl, gcc and python3 yourself."
+    fi
 fi
 
 for tool in wine winetricks curl gcc python3; do

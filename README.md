@@ -16,8 +16,12 @@ the whole install and applies every workaround.
 The two distributions differ in ways that matter, and the script handles each:
 Debian and Ubuntu patch Wine's automatic Mono download out of their packages
 while Arch and its derivatives do not, and Hyprland has none of the KDE tooling
-the KDE path relies on. Other distributions should work; the dependency step
-only knows `apt`.
+the KDE path relies on. Other distributions should work. The dependency step
+reads `/etc/os-release` to pick the package manager — `apt` (Debian, Ubuntu,
+Mint), `pacman` (Arch, CachyOS, Manjaro), `dnf` (Fedora, RHEL and rebuilds,
+which need EPEL for winetricks) or `zypper` (openSUSE) — and falls back to
+whichever of those is installed; only the `apt` and `pacman` paths have been
+tested on real installs.
 
 The two PSCAD releases ship different installers, and the script works out
 which one it was handed:
@@ -789,8 +793,11 @@ handling off and confirm a problem is really the shim's doing, set
 
 - Dongle licensing cannot work, since Wine cannot load the USB driver.
 - Certificate licensing was not tested here; only the legacy License Manager.
-- The dependency step only knows `apt`. On other distributions install wine
-  (with 32-bit support), winetricks, curl, gcc and Python 3 yourself first.
+- The dependency step knows `apt`, `pacman`, `dnf` and `zypper`. On anything
+  else (Void, Alpine, Gentoo, an immutable Fedora with only `rpm-ostree`)
+  install wine (with 32-bit support), winetricks, curl, gcc and Python 3
+  yourself first, or pass `--skip-deps`. On Arch it runs `pacman -S` without
+  `-y`, so if a package is not found, run `sudo pacman -Syu` and try again.
 - The titlebar fix is written for KWin. Other window managers need the same
   idea applied their own way, or can use `pscad-desktop`.
 - Maximise cannot be made to work. Drag to resize instead.
