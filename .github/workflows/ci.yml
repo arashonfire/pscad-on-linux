@@ -18,7 +18,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Syntax
         run: |
           bash -n install-pscad.sh
@@ -31,7 +31,7 @@ jobs:
     name: Unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run tests
         # compiler.py: the GFortran step, with Wine and curl mocked.
         # deps.py:     the prerequisite step, against mocked distributions.
@@ -64,7 +64,7 @@ jobs:
             image: registry.opensuse.org/opensuse/tumbleweed:latest
             manager: zypper
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install prerequisites in ${{ matrix.image }}
         run: >
           docker run --rm
